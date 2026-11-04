@@ -14,7 +14,6 @@ public final class LauncherActivity extends Activity {
                 "com.xiaomi.dist.notification.setting.watch.AppleWatchSettingActivity"
         );
         intent.putExtra("device_id", WatchHooks.WATCH_DEVICE_ID);
-        intent.putExtra(WatchHooks.EXTRA_OPEN_NOTIFICATION, true);
         startActivity(intent);
         finish();
     }

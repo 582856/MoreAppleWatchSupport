@@ -10,8 +10,8 @@ android {
         applicationId = "jianchen.applewatch.supportmore"
         minSdk = 31
         targetSdk = 31
-        versionCode = 37
-        versionName = "1.36"
+        versionCode = 41
+        versionName = "1.40"
     }
 
     buildTypes {

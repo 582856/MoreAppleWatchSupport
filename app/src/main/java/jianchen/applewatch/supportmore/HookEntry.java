@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
 
+import java.lang.reflect.Method;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -19,11 +20,13 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public final class HookEntry implements IXposedHookLoadPackage {
     private static final String TARGET_PACKAGE = "com.milink.service";
+    private static final String RECONNECT_PACKAGE = "com.xiaomi.mi_connect_service";
     private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam param) {
-        if (!TARGET_PACKAGE.equals(param.packageName)) {
+        if (!TARGET_PACKAGE.equals(param.packageName)
+                && !RECONNECT_PACKAGE.equals(param.packageName)) {
             return;
         }
 
@@ -36,7 +39,11 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 Context context = (Context) hookParam.args[0];
                 try {
                     WatchHooks.initializeContext(context);
-                    installHooks(context.getClassLoader());
+                    if (RECONNECT_PACKAGE.equals(param.packageName)) {
+                        installBluetoothReconnectHook(context.getClassLoader());
+                    } else {
+                        installHooks(context.getClassLoader());
+                    }
                     Log.i(WatchHooks.TAG, "legacy hooks installed");
                 } catch (Throwable throwable) {
                     XposedBridge.log("AppleWatchSupport: install failed");
@@ -46,7 +53,39 @@ public final class HookEntry implements IXposedHookLoadPackage {
         });
     }
 
+    private static void installBluetoothReconnectHook(ClassLoader classLoader) {
+        try {
+            Class<?> coreClass = XposedHelpers.findClass(
+                    "com.xiaomi.wearable.core.server.IMiWearCoreImpl",
+                    classLoader
+            );
+            XposedHelpers.findAndHookMethod(coreClass, "restoreAppleWatchDevices", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    WatchHooks.registerBluetoothReconnect(param.thisObject);
+                }
+            });
+        } catch (Throwable throwable) {
+            Log.e(WatchHooks.TAG, "install Bluetooth reconnect hook failed", throwable);
+        }
+    }
+
     private static void installHooks(ClassLoader classLoader) {
+        Class<?> settingsFragmentClass = XposedHelpers.findClass(
+                "com.xiaomi.dist.notification.setting.watch.AppleWatchSettingFragment",
+                classLoader
+        );
+        XposedHelpers.findAndHookMethod(settingsFragmentClass, "initPreferences", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    WatchHooks.addBluetoothReconnectPreference(param.thisObject, classLoader);
+                    Log.i(WatchHooks.TAG, "Bluetooth reconnect switch added");
+                } catch (Throwable throwable) {
+                    Log.e(WatchHooks.TAG, "add Bluetooth reconnect switch failed", throwable);
+                }
+            }
+        });
         Class<?> fragmentClass = XposedHelpers.findClass(
                 "com.xiaomi.dist.notification.setting.watch.WatchNotificationSyncFragment",
                 classLoader
@@ -63,6 +102,30 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 }
             }
         });
+
+        Class<?> dynamicIslandFragmentClass = XposedHelpers.findClass(
+                "com.xiaomi.dist.notification.setting.watch.WatchDynamicIslandFragment",
+                classLoader
+        );
+        XposedHelpers.findAndHookMethod(
+                dynamicIslandFragmentClass,
+                "initPreferences",
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            WatchHooks.addDynamicIslandIntervalPreference(
+                                    param.thisObject,
+                                    classLoader
+                            );
+                            Log.i(WatchHooks.TAG, "Dynamic Island interval preference added");
+                        } catch (Throwable throwable) {
+                            XposedBridge.log("AppleWatchSupport: add interval preference failed");
+                            XposedBridge.log(throwable);
+                        }
+                    }
+                }
+        );
 
         Class<?> preferenceClass = XposedHelpers.findClass(
                 "androidx.preference.Preference",
@@ -158,8 +221,12 @@ public final class HookEntry implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         if (WatchHooks.isAppleWatchDevice(param.args[1])) {
                             if (WatchHooks.isDynamicIslandNotification(param.args[0])) {
-                                Log.i(WatchHooks.TAG, "Dynamic Island notification allowed for Apple Watch");
-                                param.setResult(true);
+                                boolean allowed = WatchHooks.isDynamicIslandAllowed(
+                                        param.args[0],
+                                        param.args[1]
+                                );
+                                Log.i(WatchHooks.TAG, "Dynamic Island notification allowed=" + allowed);
+                                param.setResult(allowed);
                                 return;
                             }
                             boolean allowed = WatchHooks.isNotificationAllowed(
@@ -168,6 +235,25 @@ public final class HookEntry implements IXposedHookLoadPackage {
                             );
                             Log.i(WatchHooks.TAG, "Apple Watch notification allowed=" + allowed);
                             param.setResult(allowed);
+                        }
+                    }
+                }
+        );
+        XposedHelpers.findAndHookMethod(
+                notificationHandlerClass,
+                "transNotificationToNearby",
+                StatusBarNotification.class,
+                deviceSubInfoClass,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (WatchHooks.bufferDynamicIsland(
+                                param.thisObject,
+                                (StatusBarNotification) param.args[0],
+                                param.args[1],
+                                (Method) param.method
+                        )) {
+                            param.setResult(null);
                         }
                     }
                 }

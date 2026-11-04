@@ -2,9 +2,13 @@ package jianchen.applewatch.supportmore;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -14,10 +18,13 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
+import android.os.Build;
 import android.os.Looper;
 import android.os.Parcelable;
+import android.provider.Settings;
 import android.service.notification.StatusBarNotification;
 import android.text.Editable;
+import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.Log;
 import android.view.MotionEvent;
@@ -49,6 +56,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 
 final class WatchHooks {
@@ -64,12 +75,24 @@ final class WatchHooks {
     private static final String PREF_WHITELIST_MODE = "whitelist_mode";
     private static final String PREF_VISIBLE_APPS = "visible_apps";
     private static final String PREF_DEVICE_NAME = "device_name";
+    private static final String PREF_DYNAMIC_ISLAND_INTERVAL_SECONDS =
+            "dynamic_island_interval_seconds";
+    private static final String PREF_DYNAMIC_ISLAND_END_KEYWORDS =
+            "dynamic_island_end_keywords";
     private static final String KEY_WHITELIST_MODE = "pref_key_watch_whitelist_mode";
     private static final String KEY_DEVICE_NAME = "pref_key_watch_device_name";
     private static final String KEY_ADD_APP = "pref_key_watch_add_app";
+    private static final String KEY_BLUETOOTH_RECONNECT =
+            "jianchen_applewatch_bluetooth_auto_reconnect";
+    private static final String KEY_DYNAMIC_ISLAND_INTERVAL =
+            "pref_key_watch_dynamic_island_interval";
+    private static final String KEY_DYNAMIC_ISLAND_END_KEYWORDS =
+            "pref_key_watch_dynamic_island_end_keywords";
     private static final String APP_KEY_PREFIX = "pref_key_watch_noti_app_dynamic_";
     private static final String WEWORK_KEY = "pref_key_watch_noti_app_wework";
     private static final String DEFAULT_DEVICE_NAME = "手机";
+    private static final long DEFAULT_DYNAMIC_ISLAND_INTERVAL_SECONDS = 300L;
+    private static final String DEFAULT_DYNAMIC_ISLAND_END_KEYWORDS = "已送达";
 
     private static final List<String> DEFAULT_PACKAGE_ORDER = List.of(
             "com.android.mms",
@@ -81,8 +104,20 @@ final class WatchHooks {
     );
     private static final Set<String> DEFAULT_PACKAGES = Set.copyOf(DEFAULT_PACKAGE_ORDER);
     private static final Map<String, String> APP_LABELS = new ConcurrentHashMap<>();
+    private static final Object DYNAMIC_ISLAND_LOCK = new Object();
+    private static final Map<String, Long> DYNAMIC_ISLAND_LAST_SENT = new HashMap<>();
+    private static final Map<String, PendingDynamicIsland> DYNAMIC_ISLAND_PENDING =
+            new HashMap<>();
+    private static final ThreadLocal<Boolean> DYNAMIC_ISLAND_BYPASS = new ThreadLocal<>();
+    private static final ScheduledExecutorService DYNAMIC_ISLAND_EXECUTOR =
+            Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "AppleWatchDynamicIsland");
+                thread.setDaemon(true);
+                return thread;
+            });
     private static volatile List<ApplicationInfo> cachedApplications = List.of();
     private static volatile Context appContext;
+    private static boolean bluetoothReconnectRegistered;
 
     private WatchHooks() {
     }
@@ -164,6 +199,109 @@ final class WatchHooks {
             );
             configureAppPreference(context, preference, packageName, order++);
         }
+    }
+
+    static void addBluetoothReconnectPreference(Object fragment, ClassLoader classLoader)
+            throws Throwable {
+        Context context = (Context) getField(fragment, "mContext");
+        Object callPreference = invoke(fragment, "findPreference", "pref_key_watch_call_sync");
+        Object parent = invoke(callPreference, "getParent");
+        Object preference = invoke(fragment, "findPreference", KEY_BLUETOOTH_RECONNECT);
+        if (preference == null) {
+            Class<?> toggleClass = classLoader.loadClass(
+                    "com.xiaomi.dist.notification.setting.preference.SubscriptionCheckBoxPreference"
+            );
+            preference = toggleClass.getConstructor(Context.class).newInstance(context);
+            invoke(preference, "setKey", KEY_BLUETOOTH_RECONNECT);
+            invoke(preference, "setOrder", (Integer) invoke(callPreference, "getOrder") - 1);
+            if (!addPreference(parent, preference)) {
+                throw new IllegalStateException("Bluetooth reconnect switch was not added");
+            }
+        }
+        invoke(preference, "setTitle", "开启蓝牙后自动重连");
+        invoke(preference, "setChecked", isBluetoothReconnectEnabled(context));
+        Method listenerMethod = findCompatibleMethod(
+                preference.getClass(), "setOnPreferenceChangeListener", new Object[]{null}
+        );
+        Class<?> listenerClass = listenerMethod.getParameterTypes()[0];
+        Object listener = Proxy.newProxyInstance(
+                listenerClass.getClassLoader(),
+                new Class<?>[]{listenerClass},
+                (proxy, method, args) -> {
+                    if (method.getDeclaringClass() == Object.class) {
+                        if (method.getName().equals("hashCode")) {
+                            return System.identityHashCode(proxy);
+                        }
+                        if (method.getName().equals("equals")) {
+                            return proxy == args[0];
+                        }
+                        return "BluetoothReconnectChangeListener";
+                    }
+                    boolean enabled = Boolean.TRUE.equals(args[1]);
+                    try {
+                        // 页面与连接服务属于不同应用，使用独立设置键共享开关状态。
+                        if (Settings.Global.putInt(
+                                context.getContentResolver(),
+                                KEY_BLUETOOTH_RECONNECT,
+                                enabled ? 1 : 0
+                        )) {
+                            Log.i(TAG, "Apple Watch Bluetooth auto reconnect enabled=" + enabled);
+                            return true;
+                        }
+                    } catch (Throwable throwable) {
+                        Log.e(TAG, "failed to save Bluetooth reconnect switch", throwable);
+                    }
+                    showToast(context, "自动重连设置保存失败");
+                    return false;
+                }
+        );
+        listenerMethod.invoke(preference, listener);
+    }
+
+    private static boolean isBluetoothReconnectEnabled(Context context) {
+        return Settings.Global.getInt(
+                context.getContentResolver(), KEY_BLUETOOTH_RECONNECT, 1
+        ) == 1;
+    }
+
+    static void addDynamicIslandIntervalPreference(Object fragment, ClassLoader classLoader)
+            throws Throwable {
+        Context context = (Context) getField(fragment, "mContext");
+        Class<?> preferenceClass = classLoader.loadClass("androidx.preference.Preference");
+        Object preference = invoke(fragment, "findPreference", KEY_DYNAMIC_ISLAND_INTERVAL);
+        if (preference == null) {
+            preference = preferenceClass.getConstructor(Context.class).newInstance(context);
+            invoke(preference, "setKey", KEY_DYNAMIC_ISLAND_INTERVAL);
+            if (!addPreference(invoke(fragment, "getPreferenceScreen"), preference)) {
+                throw new IllegalStateException("Dynamic Island interval preference was not added");
+            }
+        }
+        invoke(preference, "setTitle", "手表通知时间间隔");
+        invoke(preference, "setSummary", getDynamicIslandIntervalSeconds(context) + " 秒");
+        invoke(preference, "setOrder", -2);
+        Object intervalPreference = preference;
+        setPreferenceClickListener(
+                preference,
+                () -> showDynamicIslandIntervalEditor(context, intervalPreference)
+        );
+
+        Object keywordsPreference = invoke(fragment, "findPreference", KEY_DYNAMIC_ISLAND_END_KEYWORDS);
+        if (keywordsPreference == null) {
+            keywordsPreference = preferenceClass.getConstructor(Context.class).newInstance(context);
+            invoke(keywordsPreference, "setKey", KEY_DYNAMIC_ISLAND_END_KEYWORDS);
+            if (!addPreference(invoke(fragment, "getPreferenceScreen"), keywordsPreference)) {
+                throw new IllegalStateException("Dynamic Island end keywords preference was not added");
+            }
+        }
+        invoke(keywordsPreference, "setTitle", "结束关键词");
+        String keywords = getDynamicIslandEndKeywords(context);
+        invoke(keywordsPreference, "setSummary", keywords.isEmpty() ? "未设置" : keywords);
+        invoke(keywordsPreference, "setOrder", -1);
+        Object endKeywordsPreference = keywordsPreference;
+        setPreferenceClickListener(
+                keywordsPreference,
+                () -> showDynamicIslandEndKeywordsEditor(context, endKeywordsPreference)
+        );
     }
 
     static Boolean handlePreferenceChange(Object fragment, Object preference, Object newValue)
@@ -248,6 +386,90 @@ final class WatchHooks {
         return focusParam != null && !focusParam.isEmpty();
     }
 
+    static boolean isDynamicIslandAllowed(Object notification, Object deviceSubInfo) {
+        if (!(notification instanceof StatusBarNotification)
+                || !isDynamicIslandNotification(notification)
+                || !isAppleWatchDevice(deviceSubInfo)) {
+            return false;
+        }
+        try {
+            if (!Integer.valueOf(1).equals(invoke(deviceSubInfo, "getDeviceSwitch"))) {
+                return false;
+            }
+            String packageName = ((StatusBarNotification) notification).getPackageName();
+            for (Object appInfo : (List<?>) invoke(
+                    deviceSubInfo,
+                    "getSubscriptionAppInfoList"
+            )) {
+                if (packageName.equals(invoke(appInfo, "getPackageName"))) {
+                    return true;
+                }
+            }
+        } catch (Throwable throwable) {
+            Log.w(TAG, "failed to verify Dynamic Island subscription", throwable);
+        }
+        return false;
+    }
+
+    static boolean bufferDynamicIsland(
+            Object handler,
+            StatusBarNotification notification,
+            Object deviceSubInfo,
+            Method transferMethod
+    ) {
+        if (Boolean.TRUE.equals(DYNAMIC_ISLAND_BYPASS.get())
+                || !isDynamicIslandNotification(notification)
+                || !isAppleWatchDevice(deviceSubInfo)) {
+            return false;
+        }
+        Context context = appContext;
+        if (context == null) {
+            return false;
+        }
+        long now = android.os.SystemClock.elapsedRealtime();
+        long intervalMillis = TimeUnit.SECONDS.toMillis(
+                getDynamicIslandIntervalSeconds(context)
+        );
+        String key;
+        try {
+            key = notification.getPackageName() + '|' + invoke(deviceSubInfo, "getDeviceId");
+        } catch (Throwable throwable) {
+            Log.w(TAG, "failed to build Dynamic Island buffer key", throwable);
+            return false;
+        }
+        synchronized (DYNAMIC_ISLAND_LOCK) {
+            PendingDynamicIsland pending = DYNAMIC_ISLAND_PENDING.get(key);
+            Long lastSent = DYNAMIC_ISLAND_LAST_SENT.get(key);
+            if (containsDynamicIslandPriorityKeyword(context, notification)
+                    || lastSent == null
+                    || now - lastSent >= intervalMillis) {
+                if (pending != null) {
+                    pending.future.cancel(false);
+                    DYNAMIC_ISLAND_PENDING.remove(key);
+                }
+                DYNAMIC_ISLAND_LAST_SENT.put(key, now);
+                Log.i(TAG, "Dynamic Island sent immediately package="
+                        + notification.getPackageName());
+                return false;
+            }
+            if (pending == null) {
+                pending = new PendingDynamicIsland(
+                        handler,
+                        notification,
+                        deviceSubInfo,
+                        transferMethod
+                );
+                DYNAMIC_ISLAND_PENDING.put(key, pending);
+                scheduleDynamicIsland(key, pending, intervalMillis - (now - lastSent));
+            } else {
+                pending.notification = notification;
+                pending.deviceSubInfo = deviceSubInfo;
+            }
+            Log.i(TAG, "Dynamic Island buffered package=" + notification.getPackageName());
+            return true;
+        }
+    }
+
     static boolean isAppleWatchDevice(Object deviceSubInfo) {
         try {
             return Integer.valueOf(WATCH_DEVICE_TYPE).equals(
@@ -283,6 +505,61 @@ final class WatchHooks {
     static void initializeContext(Context context) {
         Context applicationContext = context.getApplicationContext();
         appContext = applicationContext != null ? applicationContext : context;
+    }
+
+    static synchronized void registerBluetoothReconnect(Object core) throws Throwable {
+        if (bluetoothReconnectRegistered || appContext == null) {
+            return;
+        }
+        Context context = appContext;
+        Handler handler = new Handler(Looper.getMainLooper());
+        Runnable reconnect = () -> {
+            try {
+                if (!isBluetoothReconnectEnabled(context)) {
+                    Log.i(TAG, "Apple Watch Bluetooth reconnect skipped: switch off");
+                    return;
+                }
+                BluetoothManager manager = context.getSystemService(BluetoothManager.class);
+                BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
+                if (adapter == null || !adapter.isEnabled()
+                        || Boolean.TRUE.equals(getField(core, "inBindingMode"))
+                        || !Boolean.TRUE.equals(invoke(core, "isAppleWatchInterconnectionEnabled"))) {
+                    return;
+                }
+                // 原生恢复入口会校验配对状态，并跳过已连接或用户手动断开的手表。
+                invoke(core, "restoreAppleWatchDevices");
+                Log.i(TAG, "Bluetooth enabled: Apple Watch reconnect requested");
+            } catch (Throwable throwable) {
+                Log.e(TAG, "Apple Watch Bluetooth reconnect failed", throwable);
+            }
+        };
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context ignored, Intent intent) {
+                if (intent == null || !BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) {
+                    return;
+                }
+                handler.removeCallbacks(reconnect);
+                if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                        == BluetoothAdapter.STATE_ON) {
+                    if (!isBluetoothReconnectEnabled(context)) {
+                        Log.i(TAG, "Apple Watch Bluetooth reconnect skipped: switch off");
+                        return;
+                    }
+                    // 等待蓝牙栈就绪，避免刚开启时 GATT/广播服务还未准备完成。
+                    handler.postDelayed(reconnect, 3000L);
+                    Log.i(TAG, "Bluetooth enabled: Apple Watch reconnect scheduled");
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(receiver, filter, null, handler, Context.RECEIVER_EXPORTED);
+        } else {
+            context.registerReceiver(receiver, filter, null, handler);
+        }
+        bluetoothReconnectRegistered = true;
+        Log.i(TAG, "Apple Watch Bluetooth reconnect receiver registered");
     }
 
     static void openNotificationPage(Activity activity, Intent source, ClassLoader classLoader)
@@ -403,6 +680,118 @@ final class WatchHooks {
         } catch (Throwable throwable) {
             Log.e(TAG, "failed to open device name editor", throwable);
             showToast(context, "设备名称编辑器打开失败");
+        }
+    }
+
+    private static void showDynamicIslandIntervalEditor(Context context, Object preference) {
+        try {
+            EditText input = newMiuixEditText(context);
+            String currentInterval = String.valueOf(getDynamicIslandIntervalSeconds(context));
+            input.setSingleLine(true);
+            input.setInputType(InputType.TYPE_CLASS_NUMBER);
+            input.setHint("单位：秒");
+            input.setText(currentInterval);
+            input.setSelection(currentInterval.length());
+            LinearLayout inputContainer = new LinearLayout(context);
+            inputContainer.setPadding(dp(context, 28), dp(context, 4), dp(context, 28), 0);
+            inputContainer.addView(input, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            ));
+            Object builder = newMiuixDialogBuilder(context);
+            invoke(builder, "B", "手表通知时间间隔");
+            invoke(builder, "C", inputContainer);
+            invoke(
+                    builder,
+                    "r",
+                    "取消",
+                    (DialogInterface.OnClickListener) (dialog, which) -> dialog.dismiss()
+            );
+            invoke(
+                    builder,
+                    "x",
+                    "保存",
+                    (DialogInterface.OnClickListener) (dialog, which) -> {
+                        String value = input.getText().toString().trim();
+                        long seconds;
+                        try {
+                            seconds = Long.parseLong(value);
+                        } catch (NumberFormatException exception) {
+                            showToast(context, "请输入正整数");
+                            return;
+                        }
+                        if (seconds <= 0) {
+                            showToast(context, "请输入正整数");
+                            return;
+                        }
+                        getPrefs(context).edit()
+                                .putLong(PREF_DYNAMIC_ISLAND_INTERVAL_SECONDS, seconds)
+                                .apply();
+                        rescheduleDynamicIslands(seconds);
+                        try {
+                            invoke(preference, "setSummary", seconds + " 秒");
+                        } catch (Throwable throwable) {
+                            Log.e(TAG, "failed to update Dynamic Island interval summary", throwable);
+                        }
+                    }
+            );
+            invoke(builder, "D");
+        } catch (Throwable throwable) {
+            Log.e(TAG, "failed to open Dynamic Island interval editor", throwable);
+            showToast(context, "通知时间间隔编辑器打开失败");
+        }
+    }
+
+    private static void showDynamicIslandEndKeywordsEditor(Context context, Object preference) {
+        try {
+            EditText input = newMiuixEditText(context);
+            String currentKeywords = getDynamicIslandEndKeywords(context);
+            input.setSingleLine(true);
+            input.setHint("关键词1|关键词2|关键词3");
+            input.setText(currentKeywords);
+            input.setSelection(currentKeywords.length());
+            LinearLayout inputContainer = new LinearLayout(context);
+            inputContainer.setPadding(dp(context, 28), dp(context, 4), dp(context, 28), 0);
+            inputContainer.addView(input, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            ));
+            Object builder = newMiuixDialogBuilder(context);
+            invoke(builder, "B", "结束关键词");
+            invoke(builder, "C", inputContainer);
+            invoke(
+                    builder,
+                    "r",
+                    "取消",
+                    (DialogInterface.OnClickListener) (dialog, which) -> dialog.dismiss()
+            );
+            invoke(
+                    builder,
+                    "x",
+                    "保存",
+                    (DialogInterface.OnClickListener) (dialog, which) -> {
+                        List<String> keywords = new ArrayList<>();
+                        for (String keyword : input.getText().toString().split("\\|")) {
+                            String trimmed = keyword.trim();
+                            if (!trimmed.isEmpty()) {
+                                keywords.add(trimmed);
+                            }
+                        }
+                        String value = String.join("|", keywords);
+                        getPrefs(context).edit()
+                                .putString(PREF_DYNAMIC_ISLAND_END_KEYWORDS, value)
+                                .apply();
+                        try {
+                            invoke(preference, "setSummary", value.isEmpty() ? "未设置" : value);
+                        } catch (Throwable throwable) {
+                            Log.e(TAG, "failed to update Dynamic Island end keywords summary", throwable);
+                        }
+                    }
+            );
+            invoke(builder, "D");
+        } catch (Throwable throwable) {
+            Log.e(TAG, "failed to open Dynamic Island end keywords editor", throwable);
+            showToast(context, "结束关键词编辑器打开失败");
         }
     }
 
@@ -986,6 +1375,104 @@ final class WatchHooks {
                 : deviceName.trim();
     }
 
+    private static long getDynamicIslandIntervalSeconds(Context context) {
+        long seconds = getPrefs(context).getLong(
+                PREF_DYNAMIC_ISLAND_INTERVAL_SECONDS,
+                DEFAULT_DYNAMIC_ISLAND_INTERVAL_SECONDS
+        );
+        return seconds > 0 ? seconds : DEFAULT_DYNAMIC_ISLAND_INTERVAL_SECONDS;
+    }
+
+    private static String getDynamicIslandEndKeywords(Context context) {
+        String keywords = getPrefs(context).getString(
+                PREF_DYNAMIC_ISLAND_END_KEYWORDS,
+                DEFAULT_DYNAMIC_ISLAND_END_KEYWORDS
+        );
+        return keywords == null ? DEFAULT_DYNAMIC_ISLAND_END_KEYWORDS : keywords;
+    }
+
+    private static boolean containsDynamicIslandPriorityKeyword(
+            Context context, StatusBarNotification notification
+    ) {
+        android.app.Notification value = notification.getNotification();
+        if (value == null || value.extras == null) {
+            return false;
+        }
+        String[] keywords = getDynamicIslandEndKeywords(context).split("\\|");
+        for (String key : value.extras.keySet()) {
+            Object extra = value.extras.get(key);
+            if (extra instanceof CharSequence) {
+                for (String keyword : keywords) {
+                    String trimmed = keyword.trim();
+                    if (!trimmed.isEmpty() && extra.toString().contains(trimmed)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void scheduleDynamicIsland(
+            String key,
+            PendingDynamicIsland pending,
+            long delayMillis
+    ) {
+        pending.future = DYNAMIC_ISLAND_EXECUTOR.schedule(
+                () -> flushDynamicIsland(key),
+                Math.max(0L, delayMillis),
+                TimeUnit.MILLISECONDS
+        );
+    }
+
+    private static void flushDynamicIsland(String key) {
+        PendingDynamicIsland pending;
+        synchronized (DYNAMIC_ISLAND_LOCK) {
+            pending = DYNAMIC_ISLAND_PENDING.remove(key);
+            if (pending == null) {
+                return;
+            }
+            DYNAMIC_ISLAND_LAST_SENT.put(key, android.os.SystemClock.elapsedRealtime());
+        }
+        if (!isDynamicIslandAllowed(pending.notification, pending.deviceSubInfo)) {
+            Log.i(TAG, "Dynamic Island buffer dropped package="
+                    + pending.notification.getPackageName());
+            return;
+        }
+        DYNAMIC_ISLAND_BYPASS.set(true);
+        try {
+            pending.transferMethod.invoke(
+                    pending.handler,
+                    pending.notification,
+                    pending.deviceSubInfo
+            );
+            Log.i(TAG, "Dynamic Island buffer flushed package="
+                    + pending.notification.getPackageName());
+        } catch (Throwable throwable) {
+            Log.e(TAG, "failed to flush Dynamic Island buffer", throwable);
+        } finally {
+            DYNAMIC_ISLAND_BYPASS.remove();
+        }
+    }
+
+    private static void rescheduleDynamicIslands(long seconds) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        long intervalMillis = TimeUnit.SECONDS.toMillis(seconds);
+        synchronized (DYNAMIC_ISLAND_LOCK) {
+            for (Map.Entry<String, PendingDynamicIsland> entry
+                    : DYNAMIC_ISLAND_PENDING.entrySet()) {
+                PendingDynamicIsland pending = entry.getValue();
+                pending.future.cancel(false);
+                long lastSent = DYNAMIC_ISLAND_LAST_SENT.getOrDefault(entry.getKey(), now);
+                scheduleDynamicIsland(
+                        entry.getKey(),
+                        pending,
+                        intervalMillis - (now - lastSent)
+                );
+            }
+        }
+    }
+
     private static SharedPreferences getPrefs(Context context) {
         return context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
@@ -1329,6 +1816,26 @@ final class WatchHooks {
                 holder.icon.setImageDrawable(null);
             }
             return row;
+        }
+    }
+
+    private static final class PendingDynamicIsland {
+        final Object handler;
+        final Method transferMethod;
+        StatusBarNotification notification;
+        Object deviceSubInfo;
+        ScheduledFuture<?> future;
+
+        PendingDynamicIsland(
+                Object handler,
+                StatusBarNotification notification,
+                Object deviceSubInfo,
+                Method transferMethod
+        ) {
+            this.handler = handler;
+            this.notification = notification;
+            this.deviceSubInfo = deviceSubInfo;
+            this.transferMethod = transferMethod;
         }
     }
 
