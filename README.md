@@ -1,5 +1,7 @@
 仅供学习交流。
 
+[下载最新版本](https://codeberg.org/jianchen/MoreAppleWatchSupport/releases/latest) · [完整更新记录](CHANGELOG.md)
+
 # MoreAppleWatchSupport
 
 让小米手机通过“设备互联”向 Apple Watch 转发更多应用的消息。

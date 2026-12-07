@@ -18,13 +18,15 @@ import io.github.libxposed.api.XposedModuleInterface;
 
 public final class VectorEntry extends XposedModule {
     private static final String TARGET_PACKAGE = "com.milink.service";
+    private static final String RECONNECT_PACKAGE = "com.xiaomi.mi_connect_service";
     private static final AtomicBoolean ATTACH_HOOKED = new AtomicBoolean(false);
     private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
 
     @Override
     public void onPackageLoaded(XposedModuleInterface.PackageLoadedParam param) {
         if (!param.isFirstPackage()
-                || !TARGET_PACKAGE.equals(param.getPackageName())
+                || (!TARGET_PACKAGE.equals(param.getPackageName())
+                        && !RECONNECT_PACKAGE.equals(param.getPackageName()))
                 || !ATTACH_HOOKED.compareAndSet(false, true)) {
             return;
         }
@@ -39,7 +41,11 @@ public final class VectorEntry extends XposedModule {
                         Context context = (Context) chain.getArg(0);
                         if (INSTALLED.compareAndSet(false, true)) {
                             WatchHooks.initializeContext(context);
-                            installHooks(context.getClassLoader());
+                            if (RECONNECT_PACKAGE.equals(param.getPackageName())) {
+                                installBluetoothReconnectHook(context.getClassLoader());
+                            } else {
+                                installHooks(context.getClassLoader());
+                            }
                             logInfo("modern hooks installed");
                         }
                         return result;
@@ -51,6 +57,23 @@ public final class VectorEntry extends XposedModule {
     }
 
     private void installHooks(ClassLoader classLoader) throws Throwable {
+        Class<?> settingsFragmentClass = classLoader.loadClass(
+                "com.xiaomi.dist.notification.setting.watch.AppleWatchSettingFragment"
+        );
+        Method initSettingsPreferences = settingsFragmentClass.getDeclaredMethod("initPreferences");
+        initSettingsPreferences.setAccessible(true);
+        hook(initSettingsPreferences)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    try {
+                        WatchHooks.addBluetoothReconnectPreference(chain.getThisObject(), classLoader);
+                        logInfo("Bluetooth reconnect switch added");
+                    } catch (Throwable throwable) {
+                        logError("add Bluetooth reconnect switch failed", throwable);
+                    }
+                    return result;
+                });
         Class<?> fragmentClass = classLoader.loadClass(
                 "com.xiaomi.dist.notification.setting.watch.WatchNotificationSyncFragment"
         );
@@ -65,6 +88,29 @@ public final class VectorEntry extends XposedModule {
                         logInfo("application preferences added");
                     } catch (Throwable throwable) {
                         logError("add preferences failed", throwable);
+                    }
+                    return result;
+                });
+
+        Class<?> dynamicIslandFragmentClass = classLoader.loadClass(
+                "com.xiaomi.dist.notification.setting.watch.WatchDynamicIslandFragment"
+        );
+        Method initDynamicIslandPreferences = dynamicIslandFragmentClass.getDeclaredMethod(
+                "initPreferences"
+        );
+        initDynamicIslandPreferences.setAccessible(true);
+        hook(initDynamicIslandPreferences)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    try {
+                        WatchHooks.addDynamicIslandIntervalPreference(
+                                chain.getThisObject(),
+                                classLoader
+                        );
+                        logInfo("Dynamic Island interval preference added");
+                    } catch (Throwable throwable) {
+                        logError("add interval preference failed", throwable);
                     }
                     return result;
                 });
@@ -154,8 +200,12 @@ public final class VectorEntry extends XposedModule {
                 .intercept(chain -> {
                     if (WatchHooks.isAppleWatchDevice(chain.getArg(1))) {
                         if (WatchHooks.isDynamicIslandNotification(chain.getArg(0))) {
-                            logInfo("Dynamic Island notification allowed for Apple Watch");
-                            return true;
+                            boolean allowed = WatchHooks.isDynamicIslandAllowed(
+                                    chain.getArg(0),
+                                    chain.getArg(1)
+                            );
+                            logInfo("Dynamic Island notification allowed=" + allowed);
+                            return allowed;
                         }
                         boolean allowed = WatchHooks.isNotificationAllowed(
                                 chain.getArg(0),
@@ -163,6 +213,26 @@ public final class VectorEntry extends XposedModule {
                         );
                         logInfo("Apple Watch notification allowed=" + allowed);
                         return allowed;
+                    }
+                    return chain.proceed();
+                });
+
+        Method transNotificationToNearby = notificationHandlerClass.getDeclaredMethod(
+                "transNotificationToNearby",
+                statusBarNotificationClass,
+                deviceSubInfoClass
+        );
+        transNotificationToNearby.setAccessible(true);
+        hook(transNotificationToNearby)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    if (WatchHooks.bufferDynamicIsland(
+                            chain.getThisObject(),
+                            (StatusBarNotification) chain.getArg(0),
+                            chain.getArg(1),
+                            transNotificationToNearby
+                    )) {
+                        return null;
                     }
                     return chain.proceed();
                 });
@@ -229,6 +299,25 @@ public final class VectorEntry extends XposedModule {
                     }
                     return result;
                 });
+    }
+
+    private void installBluetoothReconnectHook(ClassLoader classLoader) {
+        try {
+            Class<?> coreClass = classLoader.loadClass(
+                    "com.xiaomi.wearable.core.server.IMiWearCoreImpl"
+            );
+            Method restore = coreClass.getDeclaredMethod("restoreAppleWatchDevices");
+            restore.setAccessible(true);
+            hook(restore)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        WatchHooks.registerBluetoothReconnect(chain.getThisObject());
+                        return result;
+                    });
+        } catch (Throwable throwable) {
+            logError("install Bluetooth reconnect hook failed", throwable);
+        }
     }
 
     private void logInfo(String message) {
